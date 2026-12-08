@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TFT Comp Finder</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- data-i18n="English text" is swapped for the current language by app.js (see i18n.js) -->
+<header class="top">
+  <div class="brand">
+    <span class="logo">◆</span>
+    <div>
+      <h1 data-i18n="Comp Finder">Comp Finder</h1>
+      <p class="sub" data-i18n="Pick what you were given. Get comps that fit it.">Pick what you were given. Get comps that fit it.</p>
+    </div>
+  </div>
+  <div class="top-controls">
+    <label class="field">
+      <span data-i18n="Set">Set</span>
+      <select id="setSelect"></select>
+    </label>
+    <span class="patch" id="patch"></span>
+    <button class="langbtn" id="langBtn" type="button" title="Language / 语言">中文</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- LEFT: pickers -->
+  <section class="panel picker">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="units" role="tab" data-i18n="Units">Units</button>
+      <button class="tab" data-tab="augments" role="tab" data-i18n="Augments">Augments</button>
+    </div>
+
+    <div class="tab-body" id="tab-units">
+      <input class="search" id="unitSearch" type="search" placeholder="Search units or traits…" data-i18n-ph="Search units or traits…">
+      <div class="chips" id="traitFilter"></div>
+      <div class="sorttools" id="unitTools">
+        <p class="legend"><b class="good">4.25</b> <span data-i18n="avg place (lower = better)">avg place (lower = better)</span> · <i class="hot">20%</i> <span data-i18n="play rate (red = contested)">play rate (red = contested)</span></p>
+        <label class="sortsel"><span data-i18n="Sort">Sort</span>
+          <select id="unitSort">
+            <option value="name" data-i18n="Name">Name</option>
+            <option value="avg" data-i18n="Best avg place">Best avg place</option>
+            <option value="pick" data-i18n="Least contested">Least contested</option>
+            <option value="popular" data-i18n="Most played">Most played</option>
+          </select>
+        </label>
+      </div>
+      <div id="unitGrid"></div>
+    </div>
+
+    <div class="tab-body hidden" id="tab-augments">
+      <input class="search" id="augSearch" type="search" placeholder="Search augments…" data-i18n-ph="Search augments…">
+      <div class="chips" id="augFilter">
+        <button class="chip on" data-tier="0" data-i18n="All">All</button>
+        <button class="chip" data-tier="1" data-i18n="Silver">Silver</button>
+        <button class="chip" data-tier="2" data-i18n="Gold">Gold</button>
+        <button class="chip" data-tier="3" data-i18n="Prismatic">Prismatic</button>
+        <button class="chip" data-tier="trait" data-i18n="Trait-linked">Trait-linked</button>
+      </div>
+      <div class="sorttools" id="augTools">
+        <p class="legend" data-i18n="op.gg tier beside each augment (no win/pick rates exist for augments this set)">op.gg tier beside each augment (no win/pick rates exist for augments this set)</p>
+        <label class="sortsel"><span data-i18n="Sort">Sort</span>
+          <select id="augSort">
+            <option value="name" data-i18n="Name">Name</option>
+            <option value="op" data-i18n="op.gg tier">op.gg tier</option>
+          </select>
+        </label>
+      </div>
+      <div id="augList"></div>
+    </div>
+  </section>
+
+  <!-- RIGHT: picks + results -->
+  <section class="results-col">
+    <div class="panel picks">
+      <div class="picks-head">
+        <h2 data-i18n="Your picks">Your picks</h2>
+        <div class="picks-actions">
+          <div class="seg" id="levelSeg" title="The board size the comps are built for" data-i18n-title="The board size the comps are built for">
+            <button data-level="7"></button>
+            <button data-level="8" class="on"></button>
+            <button data-level="9"></button>
+          </div>
+          <button class="ghost" id="clearBtn" data-i18n="Clear">Clear</button>
+        </div>
+      </div>
+      <div id="pickTray" class="tray"></div>
+      <p class="hint" id="pickHint" data-i18n="Click units you hit or are holding, and augments you took. Click a picked unit's 🔒 to force it into every comp.">Click units you hit or are holding, and augments you took. Click a picked unit's 🔒 to force it into every comp.</p>
+    </div>
+
+    <div id="results"></div>
+  </section>
+</main>
+
+<div id="tip" class="tip" hidden></div>
+
+<footer class="foot" id="foot">
+  Tier list: <a href="https://tftacademy.com/tierlist/comps" target="_blank" rel="noopener">TFT Academy</a> · stats and item builds: <a href="https://op.gg/tft/meta-trends/comps" target="_blank" rel="noopener">op.gg</a> (refreshed automatically).
+  Units and augments: Riot Data Dragon + tft.ninja, patch <span id="patch2"></span>. Older sets: Community Dragon. Not affiliated with Riot, TFT Academy or op.gg.
+</footer>
+
+<script src="i18n.js"></script>
+<script src="data.js"></script>
+<script src="live.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
