@@ -47,6 +47,29 @@ Then open http://localhost:8080. To refresh the live data locally: `perl tools/u
 - **Early game (before level 7)** on each comp: TFT Academy's early board for meta comps; synergy builds get a
   generated level-6 board of 1–3 cost units (plus 4-costs you hold) that leads into the final comp.
 
+## 2-1 Augments tab, positioning, radiant / artifact items
+
+- **2-1 Augments tab:** add the (up to) 3 augments you're offered. Each one shows its op.gg tier, the comps it
+  opens (built around it / in a guide / same trait) and how many of your picked units those comps use. The best
+  is starred with a verdict ("Pivot to X", "Fits the comp you are on", or "Works with any comp" for gold/item
+  augments). "I took this" adds it to your picks and opens Comp Finder.
+- **Positioning** section on every comp: a 4×7 hex board (front row on top). TFT Academy comps use the guide's
+  real placement; other comps get an automatic layout (tank front-center, carry in a back corner).
+- **Items** are grouped per unit: Core, Plan B, and Radiant / Artifact. Radiant / artifact items are only listed
+  when op.gg shows them clearly beating that unit's normal result (300+ games, avg place ≥0.2 better and ≤4.3).
+
+## Tier List tab, augment comps, items
+
+- **Tier List tab** (top of the page): TFT Academy's comp tier list laid out by tier, each comp with its carry,
+  style, op.gg rating and units. Filter by Fast 8 / Fast 9 / Reroll; click a comp for the full board in a pop-up.
+- **Comps for your augments** (top of Comp Finder results): for each augment you pick, the comps built around it
+  (op.gg's required-augment badge or a TFT Academy comp named after it), then comps whose guide recommends it, then
+  comps whose main trait is the augment's trait.
+- **Items** show how often op.gg players build each item on that unit (%) and the average placement with it,
+  plus **Plan B** items (the next most-built). Click an item to see its components and stats.
+- Card sections start closed; click a heading to open it. In the picker, traits fold into "Filter by trait",
+  each cost group folds, and **Hide** collapses the whole picker.
+
 ## Unlockable units and collapsible sections
 
 - Units that must be unlocked show a 🔒 (picker, boards, flex, early game). Each comp has a **How to unlock**

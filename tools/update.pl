@@ -43,7 +43,9 @@ sub academy {
       url   => $g->{compSlug} ? "https://tftacademy.com/tierlist/comps/$g->{compSlug}" : 'https://tftacademy.com/tierlist/comps',
       main  => ($g->{mainChampion} || {})->{apiName} // '',
       order => $g->{displayIndex} // 999,
-      units => [ map { { id => $_->{apiName}, stars => $_->{stars} // 2, items => $_->{items} || [] } } @{ $g->{finalComp} } ],
+      # pos = board hex 0-27 (row-major, row 0 = front row, row 3 = back row)
+      units => [ map { { id => $_->{apiName}, stars => $_->{stars} // 2, items => $_->{items} || [],
+                         (defined $_->{boardIndex} ? (pos => $_->{boardIndex} + 0) : ()) } } @{ $g->{finalComp} } ],
       early => [ map { $_->{apiName} } @{ $g->{earlyComp} || [] } ],
       augments => [ map { $_->{apiName} } grep { !$_->{disabled} } @{ $g->{augments} || [] } ],
       tip => $g->{augmentsTip} // '',
@@ -142,6 +144,8 @@ sub opgg {
     push @out, {
       name => $c->{name}, tier => $st->{tier} // '', avg => $st->{avgPlacement}, top4 => $st->{top4Rate},
       win => $st->{winRate}, pick => $st->{pickRate}, games => $st->{count}, level => $c->{level}, reroll => $c->{isReroll} ? 1 : 0,
+      # augments / emblems this comp is built around ("requirement badges" on op.gg)
+      req => [ map { { type => $_->{type}, key => $_->{key}, name => $_->{name} } } grep { $_->{key} } @{ $c->{requirementBadges} || [] } ],
       units => [ map { { id => $champs->[ $_->{champion} ]{key}, star => $_->{star}, role => $_->{role},
                          items => [ map { $items->[$_]{key} } @{ $_->{items} } ] } } @{ $c->{units} } ],
       flex  => [ grep { $_ } map { $champs->[ $_->{champion} ]{key} } @{ $c->{flexUnits} || [] } ],
@@ -193,7 +197,44 @@ sub opggUnitStats {
   my $boards = $sum / ($avgBoard || 8.5);
   my %out = map { $_->{key} => { games => $_->{totalCount}, avg => $_->{avgPlacement}, win => $_->{winRate},
                                  top4 => $_->{top4Rate}, pick => $boards ? $_->{totalCount} / $boards : 0 } } @$best;
-  return { units => \%out, boards => int $boards };
+  # per-unit item stats ("recommendations"): how often each unit builds an item, and how it places with it.
+  # pick = games with the item / all games of the unit.
+  my %items;
+  for my $t (tables('recommendations')) {
+    for my $r (@$t) {
+      next unless $r->{characterId} && ref $r->{itemNames} eq 'ARRAY' && @{ $r->{itemNames} } == 1 && $r->{totalChampionCount};
+      push @{ $items{ $r->{characterId} } }, { key => $r->{itemNames}[0], pick => $r->{itemCount} / $r->{totalChampionCount},
+        avg => $r->{avgPlacement}, top4 => $r->{top4Rate}, win => $r->{winRate}, games => $r->{itemCount} };
+    }
+  }
+  for my $k (keys %items) {
+    my %seen;
+    $items{$k} = [ grep { !$seen{ $_->{key} }++ } sort { $b->{pick} <=> $a->{pick} } @{ $items{$k} } ];
+    splice @{ $items{$k} }, 10 if @{ $items{$k} } > 10;    # top 10 per unit is plenty
+  }
+  return { units => \%out, boards => int $boards, items => \%items };
+}
+
+# ---------- op.gg radiant + artifact items ----------
+# /tft/meta-trends/item lists every item with its stats and the units it is most built on.
+# We keep radiant and artifact items per unit (name, icon, games, win, avg place); the site shows
+# only the ones that place clearly better than that unit normally does.
+sub opggSpecialItems {
+  my $raw = fetch('https://op.gg/tft/meta-trends/item') or return;
+  utf8::decode($raw);
+  $s = $raw; $s =~ s/\\"/"/g;
+  my (%info, %byUnit);
+  for my $t (tables('items')) {
+    for my $it (@$t) {
+      my $k = $it->{key} // ''; next unless $k =~ /Radiant|Artifact/;
+      if ($it->{name}) { $info{$k} = { name => $it->{name}, icon => $it->{imageUrl} // '', cat => ($k =~ /Artifact/ ? 'artifact' : 'radiant') } }
+      for my $c (@{ $it->{champions} || [] }) {
+        next unless $c->{characterId} && ($c->{totalCount} // 0) >= 150;
+        push @{ $byUnit{ $c->{characterId} } }, { key => $k, games => $c->{totalCount}, win => $c->{winRate}, avg => $c->{avgPlacement}, top4 => $c->{top4Rate} };
+      }
+    }
+  }
+  return %byUnit ? { units => \%byUnit, info => \%info } : undef;
 }
 
 # ---------- op.gg augment tiers ----------
@@ -234,6 +275,8 @@ my $avgBoard = 8.5;
 if ($op && @{ $op->{comps} }) { my $n = 0; $n += @{ $_->{units} } for @{ $op->{comps} }; $avgBoard = $n / @{ $op->{comps} } }
 my $us = opggUnitStats($avgBoard);
 my $as = opggAugments();
+my $sp = opggSpecialItems();
+warnf("op.gg radiant/artifact items: ", $sp ? scalar(keys %{ $sp->{info} }) . " items on " . scalar(keys %{ $sp->{units} }) . " units" : "FAILED (keeping previous)");
 warnf("op.gg unit stats: ", $us ? scalar(keys %{ $us->{units} }) . " units (~$us->{boards} boards)" : "FAILED (keeping previous)");
 warnf("op.gg augment tiers: ", $as ? scalar(keys %$as) . " augments" : "FAILED (keeping previous)");
 
@@ -247,6 +290,7 @@ my $live = {
   opggUpdated => $op ? $now : ($prev->{opggUpdated} // ''),
   unitStats => $us // $prev->{unitStats} // {},
   augStats  => $as // $prev->{augStats} // {},
+  special   => $sp // $prev->{special} // {},
   unlocks   => (%UNLOCK ? { %{ $prev->{unlocks} || {} }, %UNLOCK } : ($prev->{unlocks} // {})),
 };
 warnf("unlock requirements: ", scalar(keys %{ $live->{unlocks} }), " units");

@@ -29,17 +29,27 @@
   </div>
 </header>
 
-<main class="layout">
+<nav class="views">
+  <button class="viewbtn on" data-view="finder" data-i18n="Comp Finder">Comp Finder</button>
+  <button class="viewbtn" data-view="tier" data-i18n="Tier List">Tier List</button>
+  <button class="viewbtn" data-view="aug21" data-i18n="2-1 Augments">2-1 Augments</button>
+</nav>
+
+<section id="tierView" class="tierview hidden"></section>
+<section id="augView" class="tierview hidden"></section>
+
+<main class="layout" id="finderView">
   <!-- LEFT: pickers -->
   <section class="panel picker">
     <div class="tabs" role="tablist">
       <button class="tab active" data-tab="units" role="tab" data-i18n="Units">Units</button>
       <button class="tab" data-tab="augments" role="tab" data-i18n="Augments">Augments</button>
+      <button class="ptoggle" id="pickerToggle" data-picker-toggle type="button">Hide ▴</button>
     </div>
 
     <div class="tab-body" id="tab-units">
       <input class="search" id="unitSearch" type="search" placeholder="Search units or traits…" data-i18n-ph="Search units or traits…">
-      <div class="chips" id="traitFilter"></div>
+      <details class="pfold" id="traitFold"><summary id="traitFoldLabel">Filter by trait</summary><div class="chips" id="traitFilter"></div></details>
       <div class="sorttools" id="unitTools">
         <p class="legend"><b class="good">4.25</b> <span data-i18n="avg place (lower = better)">avg place (lower = better)</span> · <i class="hot">20%</i> <span data-i18n="play rate (red = contested)">play rate (red = contested)</span></p>
         <label class="sortsel"><span data-i18n="Sort">Sort</span>
@@ -99,6 +109,7 @@
 </main>
 
 <div id="tip" class="tip" hidden></div>
+<div id="modal" class="modal" hidden><div class="modal-box"><button class="modal-x" type="button" aria-label="Close">✕</button><div id="modalBody"></div></div></div>
 
 <footer class="foot" id="foot">
   Tier list: <a href="https://tftacademy.com/tierlist/comps" target="_blank" rel="noopener">TFT Academy</a> · stats and item builds: <a href="https://op.gg/tft/meta-trends/comps" target="_blank" rel="noopener">op.gg</a> (refreshed automatically).

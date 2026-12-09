@@ -30,6 +30,8 @@
       const pairs = [];
       SET.units.forEach(u => { if (u.zh) pairs.push([u.name.replace(/\s*\(.*\)$/, ''), u.zh.replace(/（.*）$/, '')]); });
       SET.traits.forEach(tr => { if (tr.zh) pairs.push([tr.name, tr.zh]); });
+      // augment names appear in "built around this augment" comp titles (e.g. "Lifeguard on Duty Renekton")
+      SET.augments.forEach(a => { if (a.zh?.name && a.name.length >= 6 && !/\bI+\+*$|\+$/.test(a.name)) pairs.push([a.name, a.zh.name]); });
       pairs.sort((a, b) => b[0].length - a[0].length);
       TITLE_MAP = pairs.map(([en, zh]) => [new RegExp(`(^|[^A-Za-z'])${en.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?![A-Za-z])`, 'g'), zh]);
     }
@@ -49,6 +51,8 @@
     units: new Set(), locked: new Set(), augs: new Set(),
     level: store.get('level', 8), unitQuery: '', traitFilter: null, augQuery: '', augTier: '0',
     unitSort: store.get('unitSort', 'name'), augSort: store.get('augSort', 'name'),
+    view: store.get('view', 'finder'), tierFilter: 'all',
+    offered: [], offerQuery: '',    // 2-1 augment choice
   };
 
   // ---------- set loading ----------
@@ -131,14 +135,23 @@
   const RECIPE = new Map(Object.entries(DATA.recipes || {}));
   // top `n` items for a unit, skipping ones already given to another unit in the comp when possible.
   // Uses real builds from op.gg / TFT Academy when live data has them, else the role-based BUILDS list.
-  function itemsFor(u, n = 3, taken = new Set()) {
+  function itemList(u) {
     const role = BUILDS[u.kind.build].filter(i => DATA.items[i]);
-    const list = u.liveItems?.length ? [...new Set([...u.liveItems.slice(0, 5), ...role])] : role;
+    return u.liveItems?.length ? [...new Set([...u.liveItems.slice(0, 8), ...role])] : role;
+  }
+  function itemsFor(u, n = 3, taken = new Set()) {
+    const list = itemList(u);
     const fresh = list.filter(i => !taken.has(i));
     const pick = (fresh.length >= n ? fresh : list).slice(0, n);
     pick.forEach(i => taken.add(i));
     return pick;
   }
+  // plan B: the next most-built items for this unit that are not already in its main build
+  function planB(u, main, n = 3) {
+    return itemList(u).filter(i => !main.includes(i)).slice(0, n);
+  }
+  // op.gg stats for an item on a unit: { pick, avg, top4, win, games } or null
+  const itemStat = (u, name) => u?.itemStats?.get(name) || null;
 
   // ---------- live meta data (live.js, refreshed by tools/update.pl) ----------
   const LIVE = window.TFT_LIVE || null;
@@ -217,6 +230,40 @@
       const u = byId.get(id);
       if (u) u.liveItems = [...m.entries()].sort((a, b) => b[1] - a[1]).map(e => e[0]);
     }
+    // op.gg per-unit item pick rates: the real "most built" order wins over the board-based guess
+    const ui = (LIVE.unitStats || {}).items || {};
+    for (const u of set.units) {
+      const list = (ui[u.id] || []).filter(x => !/Emblem|Component|Radiant|Artifact|Ornn|Support/.test(x.key));
+      if (!list.length) continue;
+      u.itemStats = new Map(list.map(x => [itemName(x.key), x]));
+      u.liveItems = [...new Set([...list.filter(x => x.pick >= 0.03).map(x => itemName(x.key)), ...(u.liveItems || [])])];
+    }
+    // radiant + artifact items: keep only those that place clearly better than the unit normally does
+    // (at least 300 games, average placement 0.2+ better than the unit's own, and 4.3 or better)
+    const sp = LIVE.special || {};
+    for (const [k, v] of Object.entries(sp.info || {})) {
+      ITEM_KEY[k] = v.name;
+      if (DATA.itemZhId?.[k]) NAME_ZH.set(v.name, DATA.itemZhId[k]);
+      if (!DATA.items[v.name]) DATA.items[v.name] = v.icon || DD_ITEM + k + '.png';
+    }
+    for (const u of set.units) {
+      const list = (sp.units || {})[u.id] || [], base = u.stats?.avg ?? 4.5;
+      const good = list.filter(x => x.games >= 300 && x.avg <= Math.min(4.3, base - 0.2)).sort((a, b) => a.avg - b.avg);
+      if (good.length) u.special = good.map(x => ({ ...x, name: itemName(x.key), cat: sp.info?.[x.key]?.cat || (/Artifact/.test(x.key) ? 'artifact' : 'radiant') }));
+    }
+    // op.gg comps as cards of their own (used for augment-specific comps)
+    set.opComps = (op.comps || []).map(c => {
+      const units = c.units.filter(x => byId.has(x.id));
+      const carry = units.find(x => x.role === 'carry') || units.find(x => x.items.length);
+      const tank = units.find(x => x.role === 'tank');
+      return {
+        src: 'op', title: c.name, tier: c.tier, style: c.reroll ? 'Reroll' : `Fast ${c.level || 8}`, url: 'https://op.gg/tft/meta-trends/comps',
+        main: carry?.id, tank: tank?.id, ids: units.map(x => x.id), op: c, req: c.req || [],
+        unitItems: new Map(units.map(x => [x.id, x.items.filter(k => !/Emblem/.test(k)).map(itemName)])),
+        augments: (c.req || []).filter(r => r.type === 'augment').map(r => r.key), flex: (c.flex || []).filter(id => byId.has(id)).map(id => ({ id, kind: 'op' })),
+        early: [],
+      };
+    }).filter(c => c.ids.length >= 4);
     // TFT Academy comps, each matched to the op.gg comp it overlaps most
     set.meta = (LIVE.academy || []).map(c => {
       const units = c.units.filter(x => byId.has(x.id));
@@ -227,6 +274,7 @@
         flexRaw: c.flex || [],
         early: (c.early || []).filter(id => byId.has(id)),
         ids, stars: new Map(units.map(x => [x.id, x.stars])),
+        pos: new Map(units.filter(x => Number.isInteger(x.pos)).map(x => [x.id, x.pos])),
         unitItems: new Map(units.map(x => [x.id, x.items.map(itemName)])),
         op: matchOp(ids, op.comps || []),
       };
@@ -295,6 +343,109 @@
       if ([...state.locked].some(id => !c.ids.includes(id))) score -= 6;
       return { ...c, traits, hits, augHits, score };
     }).sort((a, b) => b.score - a.score);
+  }
+  // Comps you should play because of an augment you took. For each picked augment, strongest first:
+  //  1. "requires": op.gg comps whose requirement badge is this augment, or TFT Academy comps titled after it
+  //  2. "guide":    TFT Academy comps whose guide recommends this augment
+  //  3. "trait":    for trait augments (crown, circlet, emblem…), comps whose main traits include that trait
+  function augmentComps(augIds = [...state.augs]) {
+    const out = [];
+    const tierRank = c => { const i = TIER_ORDER.indexOf(c.tier); return i < 0 ? 9 : i; };
+    const ctx0 = { emblems: new Map(), traitBoost: new Map() };
+    for (const id of augIds) {
+      const a = AUG.get(id); if (!a) continue;
+      const ids = new Set([a.id, ...(a.alias || [])]);
+      const nameRe = new RegExp(`\\b${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      const found = [];
+      const add = (c, why) => {
+        if (found.some(f => f.c === c || f.c.ids.filter(x => c.ids.includes(x)).length >= c.ids.length - 1)) return;
+        found.push({ c, why });
+      };
+      for (const c of SET.meta || []) if (nameRe.test(c.title)) add(c, 'requires');
+      for (const c of SET.opComps || []) if (c.req.some(r => ids.has(r.key))) add(c, 'requires');
+      for (const c of (SET.meta || []).filter(c => c.augments.some(x => ids.has(x))).sort((x, y) => tierRank(x) - tierRank(y))) add(c, 'guide');
+      if (a.traits.length) {
+        const byTrait = (SET.meta || []).map(c => ({ c, main: activeTraits(c.ids, ctx0).filter(x => x.idx >= 0 && !x.unique).slice(0, 3).map(x => x.name) }))
+          .filter(x => a.traits.some(t => x.main.includes(t))).sort((x, y) => tierRank(x.c) - tierRank(y.c));
+        for (const x of byTrait) add(x.c, 'trait');
+      }
+      // "requires" first; then guide / trait comps by tier (being in the guide counts as half a tier)
+      const rank = f => f.why === 'requires' ? -10 : tierRank(f.c) - (f.why === 'guide' ? 0.5 : 0);
+      found.sort((x, y) => rank(x) - rank(y));
+      if (found.length) out.push({ aug: a, comps: found.slice(0, 3) });
+    }
+    return out;
+  }
+
+  // ---------- 2-1 augment choice ----------
+  // You are offered 3 augments at stage 2-1. For each one: op.gg's tier, the comps it opens, and how well
+  // those comps fit the units you already hold. The highest score is marked as the pick; if its best comp
+  // is not the comp you are on now, the card says to pivot.
+  const OP_W = { OP: 5, S: 4, A: 3, B: 2, C: 1, D: 0 };
+  const COMP_W = { S: 4, A: 3, B: 2, C: 1, D: 0, X: 2.5 };
+  const WHY_W = { requires: 2, guide: 1, trait: 0.5 };
+  function judgeAugments(augIds) {
+    const current = SET.meta?.length && state.units.size ? rankMeta()[0] : null;
+    const res = augIds.map(id => {
+      const a = AUG.get(id);
+      const comps = (augmentComps([id])[0]?.comps || []).map(({ c, why }) => {
+        const fit = c.ids.filter(x => state.units.has(x)).length;
+        return { c, why, fit, score: (COMP_W[c.tier] ?? 1) + WHY_W[why] + fit * 0.8 };
+      }).sort((x, y) => y.score - x.score);
+      // an augment only "points to" a comp if a comp is built around it or it carries a trait;
+      // otherwise (gold, items, combat stats…) it fits any comp, even if some guides list it
+      const directional = comps.some(x => x.why !== 'guide');
+      const best = directional ? comps[0] : null;
+      const score = (OP_W[a.op] ?? 1.5) + (best ? best.score : 2.5);   // generic augments: fit any comp
+      let verdict;
+      if (!best) verdict = t('Works with any comp — stay on your current plan.');
+      else if (current && (best.c === current || best.c.title === current.title || best.c.ids.filter(x => current.ids.includes(x)).length >= 5)) verdict = t('Fits the comp you are already on.');
+      else verdict = t('Pivot to {c}', { c: best.c.src === 'op' ? best.c.title : titleText(best.c.title) }) + (best.fit ? ' — ' + t('you already have {n} of its units', { n: best.fit }) : '');
+      return { a, comps, best, score, verdict };
+    });
+    const top = Math.max(...res.map(r => r.score));
+    res.forEach(r => { r.pick = r.score === top && res.length > 1; });
+    return { res, current };
+  }
+  function renderAugView() {
+    const el = $('#augView');
+    const offered = state.offered.filter(id => AUG.has(id));
+    const q = (state.offerQuery || '').trim().toLowerCase();
+    const list = SET.augments.filter(a => !q || hit(q, a.name, a.zh?.name, a.desc, a.zh?.desc))
+      .sort((x, y) => (TIER_ORDER.indexOf(x.op) + 99) % 99 - (TIER_ORDER.indexOf(y.op) + 99) % 99 || aN(x).localeCompare(aN(y))).slice(0, 60);
+    const { res, current } = judgeAugments(offered);
+    const compTile = ({ c, why, fit }) => {
+      const main = UNIT.get(c.main) || UNIT.get(c.ids[0]);
+      return `<button class="mtile" data-opencomp="${esc(c.title)}" data-src="${c.src || 'ta'}">
+        ${tierBadge(c.tier, c.src === 'op' ? 'op.gg' : 'TFT Academy')}<img style="--cc:var(--c${Math.min(main.cost, 5)})" src="${esc(main.icon)}" alt="">
+        <span><b>${esc(c.src === 'op' ? c.title : titleText(c.title))}</b><em>${t({ requires: 'Built around it', guide: 'In the guide', trait: 'Same trait' }[why])}${fit ? ' · ' + t('you have {n}', { n: fit }) : ''}</em></span></button>`;
+    };
+    el.innerHTML = `<div class="results-head"><h2>${t('2-1 augment choice')}</h2><span>${t('Add the 3 augments you are offered; your picked units are used to judge fit.')}</span></div>
+      <div class="a21">
+        <div class="panel a21pick">
+          <input class="search" id="offerSearch" type="search" placeholder="${esc(t('Search augments…'))}" value="${esc(state.offerQuery || '')}">
+          <div class="a21list">${list.map(a => `<button class="a21opt ${offered.includes(a.id) ? 'on' : ''}" data-offer="${a.id}" data-tip-aug="${a.id}">
+            <img src="${esc(a.icon)}" alt="" loading="lazy"><span>${esc(aN(a))}</span>${a.op ? tierBadge(a.op, 'op.gg') : ''}</button>`).join('')}</div>
+        </div>
+        <div class="a21res">
+          ${current ? `<p class="hint">${t('Your current plan')}: ${tierBadge(current.tier, 'TFT Academy')} <b>${esc(titleText(current.title))}</b></p>` : `<p class="hint">${t('Tip: pick your units in Comp Finder first so the advice knows your board.')}</p>`}
+          ${offered.length ? res.map(r => `<article class="panel a21card ${r.pick ? 'pick' : ''}">
+            ${r.pick ? `<div class="reason">★ ${t('Take this one')}</div>` : ''}
+            <div class="a21head"><img src="${esc(r.a.icon)}" alt=""><div><h3>${esc(aN(r.a))}</h3>
+              <div class="style">${r.a.tier ? t(['', 'Silver', 'Gold', 'Prismatic'][r.a.tier]) + ' · ' : ''}${r.a.op ? 'op.gg ' + tierBadge(r.a.op, 'op.gg') : ''}</div></div>
+              <button class="x" data-unoffer="${r.a.id}" title="${esc(t('Remove'))}">✕</button></div>
+            <p class="adesc2">${esc(aD(r.a))}</p>
+            <p class="verdict">${esc(r.verdict)}</p>
+            ${r.comps.length ? `<div class="mtiles">${r.comps.map(compTile).join('')}</div>` : ''}
+            <button class="ghost takeaug" data-take="${r.a.id}">${t('I took this — show my comps →')}</button>
+          </article>`).join('') : `<div class="panel empty"><strong>${t('Pick the augments you are offered')}</strong>${t('Choose up to 3 from the list to compare them.')}</div>`}
+        </div>
+      </div>`;
+    const s = $('#offerSearch');
+    s.addEventListener('input', e => { state.offerQuery = e.target.value; const pos = e.target.selectionStart; renderAugView(); const n = $('#offerSearch'); n.focus(); n.setSelectionRange(pos, pos); });
+  }
+  function findComp(title, src) {
+    return (src === 'op' ? SET.opComps : SET.meta).find(c => c.title === title);
   }
   function ago(iso) {
     if (!iso) return t('unknown');
@@ -537,6 +688,7 @@
     $('#unitSort').value = state.unitSort; $('#augSort').value = state.augSort;
     $('#foot').innerHTML = ZH() ? t('footer') : FOOT_EN;
     $('#langBtn').textContent = ZH() ? 'English' : '中文';
+    $('#pickerToggle').textContent = $('.picker').classList.contains('collapsed') ? t('Show ▾') : t('Hide ▴');
     document.title = ZH() ? 'TFT 阵容推荐' : 'TFT Comp Finder';
     renderSetSelect();
   }
@@ -545,7 +697,15 @@
     const traits = SET.traits.filter(x => !(x.bp.length === 1 && x.bp[0].n === 1));
     $('#traitFilter').innerHTML = traits.map(x =>
       `<button class="chip ${state.traitFilter === x.name ? 'on' : ''}" data-trait="${esc(x.name)}">${x.icon ? `<img src="${esc(x.icon)}" alt="">` : ''}${esc(tN(x.name))}</button>`).join('');
+    // folded "Filter by trait" summary shows the active filter
+    $('#traitFoldLabel').innerHTML = esc(t('Filter by trait')) + (state.traitFilter ? ` · <b>${esc(tN(state.traitFilter))}</b>` : '');
   }
+  // cost groups the user folded in the picker (kept while the page is open)
+  const COST_CLOSED = new Set();
+  document.addEventListener('toggle', e => {
+    const d = e.target;
+    if (d instanceof HTMLDetailsElement && d.dataset.cost) d.open ? COST_CLOSED.delete(d.dataset.cost) : COST_CLOSED.add(d.dataset.cost);
+  }, true);
 
   // search matches English and Chinese names
   const hit = (q, ...vals) => vals.some(v => v && String(v).toLowerCase().includes(q));
@@ -573,10 +733,11 @@
     for (let cost = 1; cost <= 7; cost++) {
       const g = list.filter(u => u.cost === cost).sort(UNIT_SORT[state.unitSort] || UNIT_SORT.name);
       if (!g.length) continue;
-      html += `<div class="cost-group"><div class="cost-label">${t('{n}-cost', { n: cost })}</div><div class="unit-grid">` +
+      const picked = g.filter(u => state.units.has(u.id)).length;
+      html += `<details class="cost-group" data-cost="${cost}" ${COST_CLOSED.has(String(cost)) ? '' : 'open'}><summary class="cost-label">${t('{n}-cost', { n: cost })} <span>(${g.length}${picked ? ` · ✓${picked}` : ''})</span></summary><div class="unit-grid">` +
         g.map(u => `<button class="unit cost-${u.cost} ${state.units.has(u.id) ? 'sel' : ''}" data-unit="${u.id}" data-tip-unit="${u.id}">
           <div class="portrait">${img(u.icon, uN(u))}${lockMark(u)}</div><span class="uname">${esc(uN(u))}</span>${statLine(u)}</button>`).join('') +
-        `</div></div>`;
+        `</div></details>`;
     }
     $('#unitGrid').innerHTML = html || `<p class="hint">${t('No units match.')}</p>`;
   }
@@ -623,31 +784,71 @@
     return `<span class="trait ${cls}" data-tip-trait="${esc(x.name)}"><span class="hex">${tr.icon ? `<img src="${esc(tr.icon)}" alt="">` : ''}</span><b>${x.count}</b> ${esc(tN(x.name))} ${bps}</span>`;
   }
 
-  // "= [component][component]" for a completed item
-  function recipeHtml(name) {
-    const r = RECIPE.get(name);
-    if (!r) return '';
-    return `<span class="recipe" title="${esc(r.map(iN).join(' + '))}">${r.map(c => `<img src="${esc(itemIcon(c))}" alt="${esc(iN(c))}" loading="lazy">`).join('<i>+</i>')}</span>`;
+  // Item chip: icon, name and how often this unit builds it (op.gg). The components are not shown here
+  // any more; click (or hover) the item to see them in the info popup. `u` = the unit holding it.
+  function itemChip(name, u, small = false) {
+    const src = itemIcon(name), st = itemStat(u, name);
+    const avgCls = st ? (st.avg <= 4.1 ? 'good' : st.avg >= 4.5 ? 'bad' : '') : '';
+    return `<span class="item ${small ? 'small' : ''}" data-tip-item="${esc(name)}"${u ? ` data-tip-for="${u.id}"` : ''} role="button" tabindex="0">` +
+      `${src ? `<img src="${esc(src)}" alt="" loading="lazy">` : ''}<span class="iname">${esc(iN(name))}</span>` +
+      (st ? `<span class="ipick" title="${esc(t('Built on {p} of {u} games · avg place {a}', { p: pct(st.pick), u: uN(u), a: st.avg.toFixed(2) }))}">${pct(st.pick)}<b class="${avgCls}">${st.avg.toFixed(2)}</b></span>` : '') +
+      `</span>`;
   }
-  function itemChip(name) {
-    const src = itemIcon(name);
-    return `<span class="item" data-tip-item="${esc(name)}">${src ? `<img src="${esc(src)}" alt="" loading="lazy">` : ''}<span class="iname">${esc(iN(name))}</span>${recipeHtml(name)}</span>`;
+  // ---------- positioning ----------
+  // Board hexes 0-27, 7 per row: row 0 = front row (enemy side), row 3 = back row (TFT Academy's numbering).
+  // Auto layout for comps without a guide: main tank front-center, other frontliners around it,
+  // main carry in a back corner, other ranged units on the back row, the rest in the middle rows.
+  function autoPositions(ids, carryId, tankId) {
+    const pos = new Map(), used = new Set();
+    const units = ids.map(id => UNIT.get(id));
+    const isFront = u => u.kind.tank || (u.kind.front && !u.kind.carry) || (u.range && u.range <= 1);
+    const place = (u, order) => { const p = order.find(x => !used.has(x)); if (p != null) { pos.set(u.id, p); used.add(p); } };
+    const FRONT = [3, 2, 4, 1, 5, 0, 6], BACK = [27, 21, 26, 22, 25, 23, 24], MID_F = [10, 9, 11, 8, 12, 7, 13], MID_B = [17, 16, 18, 15, 19, 14, 20];
+    const tank = units.find(u => u.id === tankId), carry = units.find(u => u.id === carryId);
+    if (tank) place(tank, FRONT);
+    if (carry) place(carry, BACK);
+    const rest = units.filter(u => u !== tank && u !== carry).sort((a, b) => b.cost - a.cost);
+    for (const u of rest.filter(isFront)) place(u, [...FRONT, ...MID_F, ...MID_B, ...BACK]);
+    for (const u of rest.filter(u => !isFront(u))) place(u, u.kind.carry ? [...BACK, ...MID_B, ...MID_F, ...FRONT] : [...MID_B, ...BACK, ...MID_F, ...FRONT]);
+    return pos;
+  }
+  function boardHtml(ids, pos, carryId, tankId, auto) {
+    const at = new Map([...pos.entries()].map(([id, p]) => [p, UNIT.get(id)]));
+    const rows = [0, 1, 2, 3].map(r => `<div class="hexrow ${r % 2 ? 'odd' : ''}">${[0, 1, 2, 3, 4, 5, 6].map(cIdx => {
+      const u = at.get(r * 7 + cIdx);
+      if (!u) return '<span class="bhex"></span>';
+      const tag = u.id === carryId ? `<i class="hc">${t('C')}</i>` : u.id === tankId ? `<i class="ht">${t('T')}</i>` : '';
+      return `<span class="bhex on cost-${Math.min(u.cost, 5)}" data-tip-unit="${u.id}" title="${esc(uN(u))}"><img src="${esc(u.icon)}" alt="${esc(uN(u))}" loading="lazy">${tag}</span>`;
+    }).join('')}</div>`).join('');
+    return `<div class="hexboard"><div class="hexlabel">▲ ${t('Front (enemy side)')}</div>${rows}<div class="hexlabel">▼ ${t('Back')}</div></div>` +
+      `<p class="hint">${auto ? t('Suggested layout: tank front-center, carry in a back corner. Adjust for the enemy board.') : t('Positioning from the TFT Academy guide.')}</p>`;
+  }
+
+  // radiant / artifact chip: win rate + average placement on this unit (op.gg)
+  function specialChip(x, u) {
+    return `<span class="item special ${x.cat}" data-tip-item="${esc(x.name)}" data-tip-for="${u.id}" data-tip-special="1" role="button" tabindex="0">` +
+      `<img src="${esc(itemIcon(x.name))}" alt="" loading="lazy"><span class="iname">${esc(iN(x.name))}</span>` +
+      `<span class="ipick">${t('win')} ${pct(x.win)}<b class="good">${x.avg.toFixed(2)}</b></span></span>`;
+  }
+  // One unit's items as a self-contained block: who holds them, then Core / Plan B / Radiant-Artifact rows
+  function holderBlock(u, main, roleLabel) {
+    const b = planB(u, main);
+    const sp = (u.special || []).slice(0, 3);
+    const row = (label, html, cls = '') => `<div class="hrow ${cls}"><span class="hlab">${label}</span><div class="hitems">${html}</div></div>`;
+    return `<div class="holder2">
+      <div class="hwho" data-tip-unit="${u.id}"><img style="--cc:var(--c${Math.min(u.cost, 5)})" src="${esc(u.icon)}" alt=""><b>${esc(uN(u))}</b><span>${esc(roleLabel)}</span></div>
+      ${row(t('Core'), main.map(n => itemChip(n, u)).join(''))}
+      ${b.length ? row(t('Plan B'), b.map(n => itemChip(n, u, true)).join(''), 'pb') : ''}
+      ${sp.length ? row(t('Radiant / Artifact'), sp.map(x => specialChip(x, u)).join(''), 'sp') : ''}
+    </div>`;
   }
   // op.gg's tier for an augment, shown beside it
   const augOp = a => a.op ? `<span class="augop" title="${esc(t('op.gg augment tier {t}', { t: a.op }))}"><small>op.gg</small>${tierBadge(a.op, 'op.gg')}</span>` : '';
-  // Collapsible card section: click the heading to close / reopen. The last open/closed choice for
-  // each section type (items, early, flex, unlock, augments, notes) is remembered for new cards.
-  const SEC_OPEN = store.get('sections', {});
-  function section(key, title, body, cls = '') {
-    const open = SEC_OPEN[key] !== false;
+  // Collapsible card section: starts closed so cards stay compact; click the heading to open it,
+  // click again to close. Each card's sections open and close on their own.
+  function section(key, title, body, cls = '', open = false) {
     return `<details class="sec ${cls}" data-sec="${key}" ${open ? 'open' : ''}><summary class="itemhead">${title}</summary>${body}</details>`;
   }
-  document.addEventListener('toggle', e => {
-    const d = e.target;
-    if (!(d instanceof HTMLDetailsElement) || !d.dataset.sec) return;
-    SEC_OPEN[d.dataset.sec] = d.open;
-    store.set('sections', SEC_OPEN);
-  }, true);
 
   function augRow(augs, label) {
     if (!augs.length) return '';
@@ -715,36 +916,40 @@
     return `<span class="live"><i></i>${esc(t('TFT Academy {a} · op.gg patch {p} {b}', { a: ago(L.academyUpdated), p: L.patch || '?', b: ago(L.opggUpdated) }))}</span>`;
   }
 
+  // One card for a TFT Academy comp (c.src undefined) or an op.gg comp (c.src === 'op').
+  // opts: rank (number shown), compact (tier list), reason (why it is shown, e.g. for an augment), open (items open)
   function metaCard(c, i, opts = {}) {
+    const isOp = c.src === 'op';
     const units = c.ids.map(id => UNIT.get(id)).sort((a, b) => a.cost - b.cost || a.name.localeCompare(b.name));
     const traits = c.traits || activeTraits(c.ids, { emblems: new Map(), traitBoost: new Map() });
     const why = [];
     if (c.hits?.length) why.push(t('You have {n}: {list}.', { n: c.hits.length, list: listJoin(c.hits.map(id => uN(UNIT.get(id)))) }));
     if (c.augHits?.length) why.push(t('Fits your augment{s}: {list}.', { s: c.augHits.length > 1 ? 's' : '', list: listJoin(c.augHits.map(aN)) }));
     if (c.tip && !opts.compact) why.push(c.tip + (ZH() ? `（${t('Guide tips are in English (from TFT Academy).')}）` : ''));
-    const tankId = metaTank(c);
+    const tankId = c.tank || metaTank(c);
     const mainTraits = traits.filter(x => x.idx >= 0 && !x.unique).map(x => x.name);
     const augs = augmentsFor(mainTraits, c.augments, opts.compact ? 4 : 6);
     const role = u => t(u.id === c.main ? 'Main carry' : u.id === tankId ? 'Main tank' : u.kind.tank ? 'Tank' : 'Item holder');
     const flexList = (c.flex || []).map(f => ({ u: UNIT.get(f.id), kind: f.kind })).filter(f => f.u).slice(0, opts.compact ? 4 : 6);
+    const holders = units.filter(u => (c.unitItems.get(u.id) || []).length)
+      .sort((a, b) => (b.id === c.main) - (a.id === c.main) || (b.id === tankId) - (a.id === tankId));
+    const src = isOp ? 'op.gg' : 'TFT Academy';
     return `<article class="panel comp meta ${opts.compact ? 'compact' : ''}">
+      ${opts.reason ? `<div class="reason">${esc(opts.reason)}</div>` : ''}
       <div class="comp-head">
-        <div class="comp-title">${opts.rank ? `<span class="rank">${i + 1}</span>` : ''}${tierBadge(c.tier, 'TFT Academy')}
-          <div><h3>${esc(titleText(c.title))}</h3><div class="style">${esc(I.style(c.style))}${c.difficulty ? ' · ' + esc(t(c.difficulty.toLowerCase())) : ''} · <a href="${esc(c.url)}" target="_blank" rel="noopener">${t('TFT Academy guide ↗')}</a></div></div></div>
+        <div class="comp-title">${opts.rank ? `<span class="rank">${i + 1}</span>` : ''}${tierBadge(c.tier, src)}
+          <div><h3>${esc(isOp ? c.title : titleText(c.title))}</h3><div class="style">${esc(I.style(c.style))}${c.difficulty ? ' · ' + esc(t(c.difficulty.toLowerCase())) : ''} · <a href="${esc(c.url)}" target="_blank" rel="noopener">${t(isOp ? 'op.gg ↗' : 'TFT Academy guide ↗')}</a></div></div></div>
         ${opLine(c.op)}
       </div>
       <div class="traits">${traits.filter(x => x.idx >= 0 && !x.unique).map(traitChip).join('')}</div>
       <div class="board">${units.map(u => {
         const its = c.unitItems.get(u.id) || [];
-        const mini = its.length ? `<div class="held">${its.map(n => `<img src="${esc(itemIcon(n))}" alt="${esc(iN(n))}" data-tip-item="${esc(n)}">`).join('')}</div>` : '';
+        const mini = its.length ? `<div class="held">${its.map(n => `<img src="${esc(itemIcon(n))}" alt="${esc(iN(n))}" data-tip-item="${esc(n)}" data-tip-for="${u.id}">`).join('')}</div>` : '';
         return `<div class="unit cost-${u.cost} ${state.units.has(u.id) ? 'have' : ''}" data-tip-unit="${u.id}"><div class="portrait">${img(u.icon, uN(u))}${mini}${lockMark(u)}</div>${unitBadge(u, c.main, tankId)}<span class="uname">${esc(uN(u))}</span></div>`;
       }).join('')}</div>
-      ${opts.compact ? '' : section('items', t('Items (TFT Academy) — components shown after each item'), units
-        .filter(u => (c.unitItems.get(u.id) || []).length)
-        .sort((a, b) => (b.id === c.main) - (a.id === c.main) || (b.id === tankId) - (a.id === tankId))
-        .map(u => `
-        <div class="holder"><div class="who" data-tip-unit="${u.id}"><img class="mini" style="--cc:var(--c${Math.min(u.cost, 5)})" src="${esc(u.icon)}" alt=""><div><b>${esc(uN(u))}</b><span>${role(u)}</span></div></div>
-        <div class="its">${c.unitItems.get(u.id).map(itemChip).join('')}</div></div>`).join(''), 'itembox')}
+      ${opts.compact || !holders.length ? '' : section('items', `${t('Items')} <span>· ${esc(src)} · ${t('% = how often op.gg players build it on that unit')}</span>`,
+        holders.map(u => holderBlock(u, c.unitItems.get(u.id), role(u))).join(''), 'itembox', !!opts.open)}
+      ${section('pos', t('Positioning'), boardHtml(c.ids, c.pos?.size ? c.pos : autoPositions(c.ids, c.main, tankId), c.main, tankId, !c.pos?.size), 'posrow', !!opts.open)}
       ${earlyRow((c.early || []).map(id => UNIT.get(id)), 'TFT Academy')}
       ${flexRow(flexList)}
       ${unlockRow([...units, ...flexList.map(f => f.u)])}
@@ -753,21 +958,55 @@
     </article>`;
   }
 
-  function renderTierList(el) {
-    const groups = TIER_ORDER.map(x => [x, SET.meta.filter(c => c.tier === x)]).filter(([, l]) => l.length);
-    el.innerHTML = `<div class="results-head"><h2>${t('Current tier list')}</h2>${liveHead()}</div>
-      <p class="hint" style="margin:-4px 0 12px">${t('Pick units or augments to see which of these fit your game. X tier = needs a specific augment.')}</p>` +
-      groups.map(([tier, list]) => `<div class="tier-group"><div class="tier-label">${tierBadge(tier, 'TFT Academy')} ${list.length === 1 && !ZH() ? '1 comp' : t('{n} comps', { n: list.length })}</div>
-        ${list.map((c, i) => metaCard(c, i, { compact: true })).join('')}</div>`).join('');
+  // ---------- Tier List tab (laid out like TFT Academy's comp tier list) ----------
+  const STYLE_FILTERS = {
+    all: () => true,
+    reroll: c => /Reroll/i.test(c.style),
+    fast8: c => /Fast 8/i.test(c.style),
+    fast9: c => /Fast (9|10)/i.test(c.style),
+  };
+  function tierTile(c, idx) {
+    const main = UNIT.get(c.main) || UNIT.get(c.ids[0]);
+    const units = c.ids.map(id => UNIT.get(id)).sort((a, b) => a.cost - b.cost);
+    const locks = units.filter(u => u.unlock).length;
+    return `<button class="ctile" data-meta="${idx}" title="${esc(titleText(c.title))}">
+      <span class="ctop"><img class="cmain" style="--cc:var(--c${Math.min(main.cost, 5)})" src="${esc(main.icon)}" alt="">
+        <span class="cinfo"><b>${esc(titleText(c.title))}</b><em>${esc(I.style(c.style))}${c.difficulty ? ' · ' + esc(t(c.difficulty.toLowerCase())) : ''}</em>
+        ${c.op ? `<em class="cop">op.gg ${tierBadge(c.op.tier, 'op.gg')} ${(+c.op.avg).toFixed(2)} · ${pct(c.op.top4)}</em>` : ''}</span></span>
+      <span class="cunits">${units.map(u => `<img class="${state.units.has(u.id) ? 'have' : ''}" style="--cc:var(--c${Math.min(u.cost, 5)})" src="${esc(u.icon)}" alt="${esc(uN(u))}">`).join('')}</span>
+      ${locks ? `<span class="clock">🔒 ${locks}</span>` : ''}
+    </button>`;
   }
+  function renderTierView() {
+    const el = $('#tierView');
+    if (!SET.meta?.length) { el.innerHTML = `<div class="panel empty"><strong>${t('No tier list for this set')}</strong>${t('The live tier list is only available for the current set.')}</div>`; return; }
+    const f = STYLE_FILTERS[state.tierFilter] || STYLE_FILTERS.all;
+    const groups = TIER_ORDER.map(x => [x, SET.meta.map((c, i) => [c, i]).filter(([c]) => c.tier === x && f(c))]).filter(([, l]) => l.length);
+    const fbtn = (k, label) => `<button class="chip ${state.tierFilter === k ? 'on' : ''}" data-tierfilter="${k}">${t(label)}</button>`;
+    el.innerHTML = `<div class="results-head"><h2>${t('Comp tier list')}</h2>${liveHead()}</div>
+      <div class="chips tierfilters">${fbtn('all', 'All')}${fbtn('fast8', 'Fast 8')}${fbtn('fast9', 'Fast 9')}${fbtn('reroll', 'Reroll')}
+        <span class="hint">${t('Click a comp for its board, items, augments and how to play it. X = needs a specific augment.')}</span></div>
+      <div class="tierboard">${groups.map(([tier, list]) => `
+        <div class="tier-row"><div class="tier-name tier-${tier}">${tier}</div>
+          <div class="tier-comps">${list.map(([c, i]) => tierTile(c, i)).join('')}</div></div>`).join('')}
+      </div>`;
+  }
+  // full comp card in a pop-up window
+  function openComp(c) {
+    $('#modalBody').innerHTML = metaCard(c, 0, { open: true });
+    $('#modal').hidden = false;
+    document.body.classList.add('noscroll');
+  }
+  function closeModal() { $('#modal').hidden = true; document.body.classList.remove('noscroll'); }
 
+  // ---------- Comp Finder results ----------
   let renderToken = 0;
   function renderResults() {
     const token = ++renderToken;
     const el = $('#results');
     if (!state.units.size && !state.augs.size) {
-      if (SET.meta?.length) return renderTierList(el);
-      el.innerHTML = `<div class="panel empty"><strong>${t('Nothing picked yet')}</strong>${t("Choose the units you've hit and the augments you took.")}<br>${t('Comps will appear here and update as you go.')}</div>`;
+      el.innerHTML = `<div class="panel empty"><strong>${t('Nothing picked yet')}</strong>${t("Choose the units you've hit and the augments you took.")}<br>${t('Comps will appear here and update as you go.')}
+        ${SET.meta?.length ? `<br><button class="ghost gotier" data-view="tier">${t('See the comp tier list →')}</button>` : ''}</div>`;
       return;
     }
     el.innerHTML = `<div class="panel empty"><strong>${t('Thinking…')}</strong></div>`;
@@ -775,10 +1014,19 @@
       if (token !== renderToken) return;
       const { comps, ctx } = recommend();
       if (token !== renderToken) return;
-      const meta = SET.meta?.length ? rankMeta().filter(c => c.hits.length || c.augHits.length).slice(0, 5) : [];
-      el.innerHTML = (meta.length ? `<div class="results-head"><h2>${t('Meta comps that fit you')}</h2>${liveHead()}</div>` +
+      // 1. comps your augments call for
+      const forAug = SET.meta?.length ? augmentComps() : [];
+      const shown = new Set(forAug.flatMap(x => x.comps.map(f => f.c)));
+      const REASON = { requires: 'Built around this augment — play it', guide: 'TFT Academy recommends this augment here', trait: 'Uses this augment’s trait as a main trait' };
+      const augHtml = forAug.length ? `<div class="results-head"><h2>${t('Comps for your augments')}</h2>${liveHead()}</div>` +
+        forAug.map(({ aug, comps: list }) => `<div class="augblock"><div class="augtitle"><img src="${esc(aug.icon)}" alt="">${esc(aN(aug))}${aug.op ? tierBadge(aug.op, 'op.gg') : ''}</div>
+          ${list.map(({ c, why }, i) => metaCard(c, i, { reason: t(REASON[why]) })).join('')}</div>`).join('') : '';
+      // 2. meta comps that fit your units
+      const meta = SET.meta?.length ? rankMeta().filter(c => (c.hits.length || c.augHits.length) && ![...shown].some(s => s.title === c.title)).slice(0, 5) : [];
+      el.innerHTML = augHtml + (meta.length ? `<div class="results-head"><h2>${t('Meta comps that fit you')}</h2>${forAug.length ? '' : liveHead()}</div>` +
           meta.map((c, i) => metaCard(c, i, { rank: true })).join('') : '') +
-        `<div class="results-head"><h2>${t(meta.length ? 'Synergy builds from your picks' : 'Comps for you')}</h2><span>${t('Level {n} boards · ranked by fit', { n: state.level })}</span></div>` +
+        // 3. synergy builds
+        `<div class="results-head"><h2>${t(meta.length || forAug.length ? 'Synergy builds from your picks' : 'Comps for you')}</h2><span>${t('Level {n} boards · ranked by fit', { n: state.level })}</span></div>` +
         comps.map((c, i) => {
           const units = c.ids.map(id => UNIT.get(id)).sort((a, b) => a.cost - b.cost || a.name.localeCompare(b.name));
           const d = c.detail;
@@ -792,14 +1040,11 @@
             <div class="traits">${c.traits.filter(x => x.idx >= 0 || x.count >= 2).map(traitChip).join('')}</div>
             <div class="board">${units.map(u => {
               const held = c.items.find(h => h.unit.id === u.id);
-              const mini = held ? `<div class="held">${held.items.map(n => `<img src="${esc(itemIcon(n))}" alt="${esc(iN(n))}" data-tip-item="${esc(n)}">`).join('')}</div>` : '';
+              const mini = held ? `<div class="held">${held.items.map(n => `<img src="${esc(itemIcon(n))}" alt="${esc(iN(n))}" data-tip-item="${esc(n)}" data-tip-for="${u.id}">`).join('')}</div>` : '';
               return `<div class="unit cost-${u.cost} ${ctx.have.has(u.id) ? 'have' : ''}" data-tip-unit="${u.id}"><div class="portrait">${img(u.icon, uN(u))}${mini}${lockMark(u)}</div>${unitBadge(u, c.carry.id, c.tank?.id)}<span class="uname">${esc(uN(u))}</span></div>`;
             }).join('')}</div>
-            ${section('items', t('Recommended items — components shown after each item'), c.items.map(h => `
-              <div class="holder">
-                <div class="who cost-${h.unit.cost}" data-tip-unit="${h.unit.id}"><img class="mini" style="--cc:var(--c${Math.min(h.unit.cost, 5)})" src="${esc(h.unit.icon)}" alt=""><div><b>${esc(uN(h.unit))}</b><span>${t(h.role)}</span></div></div>
-                <div class="its">${h.items.map(itemChip).join('')}</div>
-              </div>`).join(''), 'itembox')}
+            ${section('items', `${t('Items')} <span>· ${t('% = how often op.gg players build it on that unit')}</span>`, c.items.map(h => holderBlock(h.unit, h.items, t(h.role))).join(''), 'itembox')}
+            ${section('pos', t('Positioning'), boardHtml(c.ids, autoPositions(c.ids, c.carry.id, c.tank?.id), c.carry.id, c.tank?.id, true), 'posrow')}
             ${earlyRow(d.early)}
             ${(() => { const fl = synergyFlex(c); return flexRow(fl) + unlockRow([...units, ...fl.map(f => f.u)]); })()}
             ${augRow(augmentsFor(c.mainTraits, near ? near.meta.augments.slice(0, 3) : [], 6), 'Recommended augments')}
@@ -817,8 +1062,18 @@
     }
   }
 
-  function renderAll() { renderStatic(); renderAugTierChips(); renderTraitFilter(); renderUnits(); renderAugs(); renderTray(); renderResults(); }
-  function changed() { save(); renderUnits(); renderAugs(); renderTray(); renderResults(); }
+  // top-level views: Comp Finder (picker + results) or Tier List
+  function renderView() {
+    const v = ['finder', 'tier', 'aug21'].includes(state.view) ? state.view : 'finder';
+    $('#finderView').classList.toggle('hidden', v !== 'finder');
+    $('#tierView').classList.toggle('hidden', v !== 'tier');
+    $('#augView').classList.toggle('hidden', v !== 'aug21');
+    $$('.viewbtn').forEach(b => b.classList.toggle('on', b.dataset.view === v));
+    if (v === 'tier') renderTierView();
+    if (v === 'aug21') renderAugView();
+  }
+  function renderAll() { renderStatic(); renderAugTierChips(); renderTraitFilter(); renderUnits(); renderAugs(); renderTray(); renderResults(); renderView(); }
+  function changed() { save(); renderUnits(); renderAugs(); renderTray(); renderResults(); if (state.view === 'tier') renderTierView(); }
 
   // ---------- events ----------
   $('#langBtn').addEventListener('click', () => {
@@ -826,10 +1081,33 @@
     tip.hidden = true;
     renderAll();
   });
+  $('#modal').addEventListener('click', e => { if (e.target.id === 'modal' || e.target.closest('.modal-x')) closeModal(); });
+  addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); tip.hidden = true; } });
   document.addEventListener('click', e => {
     const t = e.target.closest('button'); if (!t || t.id === 'langBtn') return;
     const d = t.dataset;
-    if (d.tab) {
+    if (d.view) {
+      state.view = d.view; store.set('view', state.view); tip.hidden = true; renderView(); scrollTo(0, 0);
+    } else if (d.meta !== undefined && t.closest('#tierView')) {
+      openComp(SET.meta[+d.meta]);
+    } else if (d.offer) {
+      // 2-1 helper: toggle an offered augment (max 3)
+      const i = state.offered.indexOf(d.offer);
+      if (i >= 0) state.offered.splice(i, 1); else { state.offered.push(d.offer); if (state.offered.length > 3) state.offered.shift(); }
+      tip.hidden = true; renderAugView();
+    } else if (d.unoffer) {
+      state.offered = state.offered.filter(x => x !== d.unoffer); renderAugView();
+    } else if (d.take) {
+      state.augs.add(d.take); state.view = 'finder'; store.set('view', 'finder'); changed(); renderView(); scrollTo(0, 0);
+    } else if (d.opencomp) {
+      const c = findComp(d.opencomp, d.src); if (c) openComp(c);
+    } else if (d.tierfilter) {
+      state.tierFilter = d.tierfilter; renderTierView();
+    } else if (d.pickerToggle !== undefined) {
+      const p = $('.picker'); p.classList.toggle('collapsed');
+      t.textContent = p.classList.contains('collapsed') ? I.t('Show ▾') : I.t('Hide ▴');
+    } else if (d.tab) {
+      $('.picker').classList.remove('collapsed'); $('#pickerToggle').textContent = I.t('Hide ▴');
       $$('.tab').forEach(b => b.classList.toggle('active', b === t));
       $('#tab-units').classList.toggle('hidden', d.tab !== 'units');
       $('#tab-augments').classList.toggle('hidden', d.tab !== 'augments');
@@ -872,8 +1150,14 @@
       const name = el.dataset.tipItem;
       const fits = Object.keys(BUILDS).filter(b => BUILDS[b].slice(0, 4).includes(name)).map(b => t(BUILD_LABEL[b]));
       const r = RECIPE.get(name);
+      const holder = el.dataset.tipFor ? UNIT.get(el.dataset.tipFor) : null;
+      const st = itemStat(holder, name);
+      const spc = !st && holder?.special?.find(x => x.name === name);
       h = `<h4>${esc(iN(name))}</h4>` +
-        (r ? `<div class="tiprecipe">${r.map(c => `<span><img src="${esc(itemIcon(c))}" alt="">${esc(iN(c))}</span>`).join('<i>+</i>')}</div>` : '') +
+        (r ? `<div class="tmuted">${t('Build it from')}</div><div class="tiprecipe">${r.map(c => `<span><img src="${esc(itemIcon(c))}" alt="">${esc(iN(c))}</span>`).join('<i>+</i>')}</div>` : '') +
+        (st ? `<div class="tipstats">${esc(t('On {u}: built in {p} of games · avg place {a} · top 4 {b}', { u: uN(holder), p: pct(st.pick), a: st.avg.toFixed(2), b: pct(st.top4) }))}</div>` : '') +
+        (spc ? `<div class="tipstats">${esc(t('On {u}: avg place {a} · win {w} · top 4 {b} ({g} games)', { u: uN(holder), a: spc.avg.toFixed(2), w: pct(spc.win), b: pct(spc.top4), g: spc.games.toLocaleString() }))}<br>` +
+          `<span class="tmuted">${esc(t(spc.cat === 'artifact' ? 'Artifact — from Ornn anvils / augments' : 'Radiant — from radiant armories / augments'))}</span></div>` : '') +
         `<div class="tmuted">${esc(t('Good on: {list}', { list: listJoin([...new Set(fits)]) || t('situational') }))}</div>`;
     } else if (el.dataset.tipUnit) {
       const u = UNIT.get(el.dataset.tipUnit);
@@ -900,17 +1184,26 @@
     tip.innerHTML = h; tip.hidden = false;
   }
   if (!touch) {
+    // hover shows info; clicking an item pins its info (components, stats) until you click elsewhere
+    let pinned = false;
     document.addEventListener('mouseover', e => {
+      if (pinned) return;
       const el = e.target.closest(TIP_SEL);
       if (!el) { tip.hidden = true; return; }
       showTip(el); place(e.clientX + 14, e.clientY + 14);
     });
-    document.addEventListener('mousemove', e => { if (!tip.hidden) place(e.clientX + 14, e.clientY + 14); });
+    document.addEventListener('mousemove', e => { if (!tip.hidden && !pinned) place(e.clientX + 14, e.clientY + 14); });
+    document.addEventListener('click', e => {
+      const el = e.target.closest('[data-tip-item]');
+      if (!el) { if (pinned) { pinned = false; tip.hidden = true; } return; }
+      showTip(el); pinned = true;
+      const r = el.getBoundingClientRect(); place(r.left, r.bottom + 6);
+    });
   } else {
     // phones: tap a unit/item/augment/trait in the results to show its info, tap anywhere else to close
     document.addEventListener('click', e => {
       const el = e.target.closest(TIP_SEL);
-      if (!el || !el.closest('#results, #pickTray') || e.target.closest('a, button')) { tip.hidden = true; return; }
+      if (!el || !el.closest('#results, #pickTray, #modal') || e.target.closest('a, button')) { tip.hidden = true; return; }
       showTip(el);
       const r = el.getBoundingClientRect();
       place(r.left, r.bottom + 6);
